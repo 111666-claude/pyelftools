@@ -1,0 +1,6 @@
+Processing file: ./examples/sample_exe64.elf
+Address 0x400400: start.S:65:0 (CU offset 0)
+Address 0x400503: z.c:3:0 (CU offset 258)
+Address 0x400520: elf-init.c:140:0 (CU offset 418)
+Address 0x400596: elf-init.c:125:0 (CU offset 418)
+Address 0xdeadbeef: no source mapping

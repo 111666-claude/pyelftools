@@ -193,3 +193,61 @@ interpreted in a special manner. **pyelftools** attempts to provide a
 convenient Pythonic API for this information whenever possible. There\'s
 no way around it - to even understand the API one must have some grasp
 of the [DWARF standard](https://dwarfstd.org/).
+
+### Address-to-source index
+
+Resolving a crash address to a source file and line traditionally means
+iterating over every compilation unit, decoding its `.debug_line` line
+program and scanning its state rows (as in the
+[dwarf_decode_address example](../examples/dwarf_decode_address.py)).
+When many addresses have to be resolved, callers had to build their own
+binary-search index on top of that scan.
+
+**pyelftools** provides a compact, read-only index built from all DWARF
+line programs:
+
+```python
+from elftools.elf.elffile import ELFFile
+
+with open('program', 'rb') as f:
+    dwarfinfo = ELFFile(f).get_dwarf_info()
+    index = dwarfinfo.address_index          # built once, cached
+    location = index.lookup(0x400503)
+    if location is None:
+        print('address has no line-table mapping')
+    else:
+        # SourceLocation(file: bytes, line: int, column: int, cu: CompileUnit)
+        print(location.filename, location.line, location.column,
+              location.cu.cu_offset)
+```
+
+`DWARFInfo.get_address_index()` returns the same cached index and
+`DWARFInfo.find_source_location(address)` is a convenience wrapper for
+`index.lookup(address)`. The result is a `SourceLocation` named tuple;
+`file` is the file name as stored in the line program header (bytes,
+matching the rest of the DWARF API) and `filename` decodes it as UTF-8.
+An address that falls before the first row, in a gap between sequences,
+or at/beyond an `end_sequence` boundary resolves to `None`; the
+`end_sequence` address itself is the first byte past the sequence and is
+not mapped.
+
+Each CU contributes a `LineAddressIndex` (also available directly via
+`line_program.build_address_index(cu)`), and `AddressIndex.cu_indexes`
+exposes them in `iter_CUs()` order. Lookup uses binary search over
+packed `array` storage, so a million queries take well under a second on
+a table of a hundred thousand intervals while the index stays a few
+MiB. The index is fully built before it is published and is then
+immutable, so concurrent read-only queries need no locking.
+
+CU address ranges are normally disjoint in a linked executable or shared
+object; in that case `lookup` is a single binary search over a merged
+interval table. In inputs where ranges overlap (for example relocatable
+objects with several CUs anchored at address 0, or hand-crafted DWARF),
+`lookup` returns the first matching CU in `iter_CUs()` order -- the same
+precedence as the entry-scanning decoder -- and
+`AddressIndex.lookup_all(address)` returns every matching
+`SourceLocation` across all CUs. Corrupt or truncated line program data
+raises `ELFParseError` with absolute file-offset context.
+
+The [dwarf_address_index example](../examples/dwarf_address_index.py)
+shows command-line usage.

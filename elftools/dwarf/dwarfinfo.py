@@ -16,6 +16,7 @@ from ..common.exceptions import DWARFError
 from ..common.utils import dwarf_assert, parse_cstring_from_stream, struct_parse
 from ..construct.lib.container import Container
 from .abbrevtable import AbbrevTable
+from .addressindex import AddressIndex, SourceLocation
 from .aranges import ARanges
 from .callframe import CallFrameInfo
 from .compileunit import CompileUnit
@@ -355,6 +356,34 @@ class DWARFInfo:
                     top_DIE.attributes['DW_AT_stmt_list'].value, CU.structs)
         else:
             return None
+
+    @cached_property
+    def address_index(self) -> AddressIndex:
+        """ Compact address-to-source-location index over all line programs.
+
+        Built once on first access (and then cached) by scanning every CU's
+        line program; use :meth:`AddressIndex.lookup` for O(log rows) queries
+        returning a :class:`~.addressindex.SourceLocation` with file, line,
+        column and CU.  CUs without a line program are skipped; if the file
+        has no ``.debug_line`` section the index is empty and every lookup
+        returns ``None``.  Corrupt line program data raises
+        :class:`~elftools.common.exceptions.ELFParseError` with absolute
+        file-offset context.
+        """
+        return AddressIndex(self)
+
+    def get_address_index(self) -> AddressIndex:
+        """ Return the cached :attr:`address_index`, building it if needed.
+        """
+        return self.address_index
+
+    def find_source_location(self, address: int) -> SourceLocation | None:
+        """ Convenience wrapper around ``self.address_index.lookup(address)``.
+
+        Returns the :class:`~.addressindex.SourceLocation` for ``address`` or
+        ``None`` when the address has no line-table mapping.
+        """
+        return self.address_index.lookup(address)
 
     def has_CFI(self) -> bool:
         """ Does this dwarf info have a dwarf_frame CFI section?

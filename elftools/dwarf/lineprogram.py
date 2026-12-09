@@ -19,6 +19,8 @@ from .constants import DW_LNE, DW_LNS
 
 if TYPE_CHECKING:
     from ..construct.lib.container import Container
+    from .addressindex import LineAddressIndex
+    from .compileunit import CompileUnit
     from .structs import DWARFStructs
 
 
@@ -133,6 +135,22 @@ class LineProgram:
             with readelf and debugging.
         """
         return self._decode_line_program
+
+    def build_address_index(
+        self,
+        cu: CompileUnit | None = None,
+    ) -> LineAddressIndex:
+        """ Build a compact address-to-source index for this line program.
+
+        The returned :class:`~.addressindex.LineAddressIndex` supports
+        binary-search ``lookup(address)`` queries without re-scanning the
+        program entries.  ``cu`` is the owning compile unit, used to attach
+        the CU to each resolved source location.
+        """
+        # Imported lazily to keep the module dependency graph acyclic.
+        from .addressindex import LineAddressIndex
+
+        return LineAddressIndex(self, cu)
 
     #------ PRIVATE ------#
 
