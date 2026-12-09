@@ -102,6 +102,48 @@ indeed contains a valid ELF object. Methods of this class allow you to
 enumerate the sections and segments it contains, as well as extracting
 the debug information contained within it.
 
+### Streaming from pipes and other non-seekable sources
+
+`ELFFile` needs a seekable stream: its constructor seeks to the end to
+determine the file length, and parsing jumps between the ELF header, the
+section/segment tables and section data at arbitrary offsets. A pipe,
+socket or other sequential stream raises `OSError` (`Illegal seek`) on
+the first seek.
+
+For such inputs use the bounded streaming entry point in
+`elftools/elf/streaming.py` (or the `ELFFile.open_stream` /
+`ELFFile.from_stream` classmethods). It spools the sequential source in
+fixed-size chunks into a seekable cache: the first `max_memory` bytes
+(default 8 MiB) stay in memory and larger inputs spill to a named temporary
+file. Memory use is therefore bounded independently of the input size,
+and the returned object is an ordinary `ELFFile` -- all section, segment,
+symbol and DWARF APIs work unchanged and produce identical results to a
+seekable file. The temporary file is removed when the context manager
+exits (including on errors and cancellation):
+
+```python
+import sys
+from elftools.elf.streaming import open_stream
+
+# `sys.stdin.buffer` is a non-seekable pipe when data is piped in.
+with open_stream(sys.stdin.buffer) as elf:
+    for section in elf.iter_sections():
+        print(section.name, section['sh_type'], section['sh_size'])
+
+    symtab = elf.get_section_by_name('.symtab')
+    if symtab is not None:
+        for symbol in symtab.iter_symbols():
+            print(symbol.name, symbol['st_value'])
+```
+
+If you need the `ELFFile` outside a `with` block, use
+`elf = ELFFile.from_stream(pipe)` and call `elf.close()` when done; this
+also removes the spool temporary file. The spool directory and memory
+threshold can be tuned with the `temp_dir` and `max_memory` keyword
+arguments. For an already-seekable file on disk, prefer
+`ELFFile.load_from_path(path)` or `ELFFile(open(path, 'rb'))`, which need
+no spooling.
+
 ### ELF sections
 
 The main informational unit of an ELF file is a \"section\". The

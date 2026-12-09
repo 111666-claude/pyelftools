@@ -113,11 +113,18 @@ class Section:
                 # Read the data to decompress starting right after the
                 # compression header until the end of the section.
                 hdr_size: int = self.structs.Elf_Chdr.sizeof()
+                compressed_offset = self['sh_offset'] + hdr_size
                 compressed = stream_read(
-                    self.stream, self['sh_offset'] + hdr_size, self['sh_size'] - hdr_size)
+                    self.stream, compressed_offset, self['sh_size'] - hdr_size)
 
                 decomp = zlib.decompressobj()
-                result = decomp.decompress(compressed, self.data_size)
+                try:
+                    result = decomp.decompress(compressed, self.data_size)
+                except zlib.error as e:
+                    raise ELFCompressionError(
+                        f'Corrupt ELFCOMPRESS_ZLIB data in section {self.name!r} '
+                        f'at file offset {compressed_offset}: {e}'
+                    ) from e
             elif isinstance(c_type, int):
                 raise ELFCompressionError(
                     f'Unknown compression type: {c_type:#0x}'
@@ -129,8 +136,9 @@ class Section:
 
             if len(result) != self._decompressed_size:
                 raise ELFCompressionError(
-                    f'Decompressed data is {len(result)} bytes long, should be {self._decompressed_size} bytes'
-                    ' long'
+                    f'Decompressed data is {len(result)} bytes long, should be '
+                    f'{self._decompressed_size} bytes long '
+                    f'(compressed section {self.name!r} at file offset {self["sh_offset"]})'
                 )
         else:
             result = stream_read(self.stream, self['sh_offset'], self._decompressed_size)

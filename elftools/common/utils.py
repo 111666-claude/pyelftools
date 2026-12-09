@@ -59,7 +59,11 @@ def struct_parse(struct: Construct, stream: IO[bytes], stream_pos: int | None = 
     try:
         return struct.parse_stream(stream)
     except ConstructError as e:
-        raise ELFParseError(str(e))
+        # Attach the absolute file offset the failed parse started at so that
+        # truncated/misplaced structures can be located in the input.
+        if stream_pos is not None:
+            raise ELFParseError(f'{e} (at offset {stream_pos})') from e
+        raise ELFParseError(str(e)) from e
 
 
 def parse_cstring_from_stream(stream: IO[bytes], stream_pos: int | None = None) -> bytes | None:

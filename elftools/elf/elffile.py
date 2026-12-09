@@ -12,11 +12,12 @@ import io
 import os
 import struct
 import zlib
+from contextlib import AbstractContextManager
 from functools import cached_property
 from io import BytesIO
 from typing import IO, TYPE_CHECKING, Any
 
-from ..common.exceptions import ELFError, ELFParseError
+from ..common.exceptions import ELFCompressionError, ELFError, ELFParseError
 from ..common.utils import elf_assert, struct_parse
 from ..dwarf.dwarf_util import _file_crc32
 from ..dwarf.dwarfinfo import DebugSectionDescriptor, DwarfConfig, DWARFInfo
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     from ..construct.lib.container import Container
+    from .streaming import BoundedSpoolStream
 
 
 class ELFFile:
@@ -89,24 +91,49 @@ class ELFFile:
         stream_loader: Callable[[str], IO[bytes]] | None = None,
     ) -> None:
         self.stream = stream
-        self.stream.seek(0, io.SEEK_END)
-        self.stream_len = self.stream.tell()
+        # A non-seekable source (a pipe, socket, ...) fails the first
+        # SEEK_END. Spool it through the bounded cache so the unchanged parser
+        # can use random access; the dedicated entry points in
+        # elftools.elf.streaming expose the spool bounds and temp directory.
+        auto_spool: BoundedSpoolStream | None = None
+        try:
+            self.stream.seek(0, io.SEEK_END)
+            self.stream_len = self.stream.tell()
+        except (OSError, ValueError):
+            from .streaming import BoundedSpoolStream
 
-        self._identify_file()
-        self.structs = ELFStructs(
-            little_endian=self.little_endian,
-            elfclass=self.elfclass)
+            auto_spool = BoundedSpoolStream(stream)
+            self.stream = auto_spool
+            try:
+                self.stream.seek(0, io.SEEK_END)
+                self.stream_len = self.stream.tell()
+            except BaseException:
+                auto_spool.close()
+                raise
 
-        self.structs.create_basic_structs()
-        self.header = self._parse_elf_header()
-        self.structs.create_advanced_structs(
-                self['e_type'],
-                self['e_machine'],
-                self['e_ident']['EI_OSABI'])
-        self.stream.seek(0)
-        self.e_ident_raw = self.stream.read(16)
+        try:
+            self._identify_file()
+            self.structs = ELFStructs(
+                little_endian=self.little_endian,
+                elfclass=self.elfclass)
 
-        self.stream_loader = stream_loader
+            self.structs.create_basic_structs()
+            self.header = self._parse_elf_header()
+            self.structs.create_advanced_structs(
+                    self['e_type'],
+                    self['e_machine'],
+                    self['e_ident']['EI_OSABI'])
+            self.stream.seek(0)
+            self.e_ident_raw = self.stream.read(16)
+
+            self.stream_loader = stream_loader
+        except BaseException:
+            # The auto-created spool is owned by this (failed) construction;
+            # close it so its temporary file and the source stream are released.
+            # A stream passed in directly remains the caller's responsibility.
+            if auto_spool is not None:
+                auto_spool.close()
+            raise
 
     @classmethod
     def load_from_path(cls, path: str | bytes) -> ELFFile:
@@ -146,6 +173,83 @@ class ELFFile:
 
             return open(rel_path, 'rb')
         return loader
+
+    @classmethod
+    def from_stream(
+        cls,
+        stream: IO[bytes],
+        stream_loader: Callable[[str], IO[bytes]] | None = None,
+        *,
+        max_memory: int | None = None,
+        chunk_size: int | None = None,
+        temp_dir: str | os.PathLike[str] | None = None,
+        close_source: bool = True,
+    ) -> ELFFile:
+        """Create an ELFFile from a binary stream that may be non-seekable.
+
+            Unlike the constructor (which requires a seekable stream and seeks
+            to its end immediately), this entry spools a sequential source such
+            as a pipe or socket through a bounded in-memory/temporary-file
+            cache first, then parses the spool with the regular ELF logic.
+            The returned ELFFile owns the spool; call close() (or use it as a
+            context manager) to release memory and remove the temporary file.
+
+            ``max_memory``/``chunk_size`` default to the bounds in
+            :mod:`elftools.elf.streaming`.
+
+            See :mod:`elftools.elf.streaming` for the context-manager variant
+            and the full set of options.
+        """
+        # Imported lazily to avoid an import cycle (streaming imports ELFFile).
+        from .streaming import (
+            DEFAULT_CHUNK_SIZE,
+            DEFAULT_MAX_IN_MEMORY,
+        )
+        from .streaming import (
+            from_stream as _from_stream,
+        )
+
+        return _from_stream(
+            stream,
+            stream_loader,
+            max_memory=DEFAULT_MAX_IN_MEMORY if max_memory is None else max_memory,
+            chunk_size=DEFAULT_CHUNK_SIZE if chunk_size is None else chunk_size,
+            temp_dir=temp_dir,
+            close_source=close_source)
+
+    @classmethod
+    def open_stream(
+        cls,
+        stream: IO[bytes],
+        stream_loader: Callable[[str], IO[bytes]] | None = None,
+        *,
+        max_memory: int | None = None,
+        chunk_size: int | None = None,
+        temp_dir: str | os.PathLike[str] | None = None,
+        close_source: bool = True,
+    ) -> AbstractContextManager[ELFFile]:
+        """Context-manager variant of :meth:`from_stream` with automatic cleanup.
+
+            Returns a context manager yielding an ELFFile parsed from a
+            possibly non-seekable stream; the spool and its temporary file are
+            closed/removed on exit, including when the body raises or is
+            cancelled.
+        """
+        from .streaming import (
+            DEFAULT_CHUNK_SIZE,
+            DEFAULT_MAX_IN_MEMORY,
+        )
+        from .streaming import (
+            open_stream as _open_stream,
+        )
+
+        return _open_stream(
+            stream,
+            stream_loader,
+            max_memory=DEFAULT_MAX_IN_MEMORY if max_memory is None else max_memory,
+            chunk_size=DEFAULT_CHUNK_SIZE if chunk_size is None else chunk_size,
+            temp_dir=temp_dir,
+            close_source=close_source)
 
     def num_sections(self) -> int:
         """ Number of sections in the file
@@ -947,31 +1051,46 @@ class ELFFile:
         """ Returns the uncompressed contents of the provided DWARF section.
         """
         # TODO: support other compression formats from readelf.c
-        assert section.size > 12, 'Unsupported compression format.'
+        base_offset = section.global_offset if section.global_offset is not None else 0
+        if section.size <= 12:
+            raise ELFCompressionError(
+                f'Unsupported compression format in section {section.name!r} '
+                f'at file offset {base_offset}: size {section.size}')
 
         section.stream.seek(0)
         # According to readelf.c the content should contain "ZLIB"
         # followed by the uncompressed section size - 8 bytes in
         # big-endian order
         compression_type = section.stream.read(4)
-        assert compression_type == b'ZLIB', \
-            f'Invalid compression type: {compression_type!r}'
+        if compression_type != b'ZLIB':
+            raise ELFCompressionError(
+                f'Invalid compression type at file offset {base_offset}: '
+                f'{compression_type!r}')
 
         uncompressed_size = struct.unpack('>Q', section.stream.read(8))[0]
 
         decompressor = zlib.decompressobj()
         uncompressed_stream = BytesIO()
-        while True:
-            chunk = section.stream.read(4096)
-            if not chunk:
-                break
-            uncompressed_stream.write(decompressor.decompress(chunk))
-        uncompressed_stream.write(decompressor.flush())
+        try:
+            while True:
+                chunk = section.stream.read(4096)
+                if not chunk:
+                    break
+                uncompressed_stream.write(decompressor.decompress(chunk))
+            uncompressed_stream.write(decompressor.flush())
+        except zlib.error as e:
+            # The raw deflate stream begins after the 12-byte ZLIB header.
+            raise ELFCompressionError(
+                f'Corrupt ZLIB compressed data in section {section.name!r} '
+                f'at file offset {base_offset + 12}: {e}') from e
 
         uncompressed_stream.seek(0, io.SEEK_END)
         size = uncompressed_stream.tell()
-        assert uncompressed_size == size, \
-                f'Wrong uncompressed size: expected {uncompressed_size!r}, but got {size!r}'
+        if uncompressed_size != size:
+            raise ELFCompressionError(
+                f'Wrong uncompressed size in section {section.name!r} at file '
+                f'offset {base_offset}: expected {uncompressed_size}, '
+                f'but got {size}')
 
         return section._replace(stream=uncompressed_stream, size=size)
 

@@ -58,11 +58,12 @@ class TestCompressedSupport(unittest.TestCase):
             try:
                 section.data()
             except ELFCompressionError as exc:
-                self.assertEqual(
-                    str(exc),
+                self.assertIn(
                     'Decompressed data is 807 bytes long, should be 808 bytes'
-                    ' long'
-                )
+                    ' long',
+                    str(exc))
+                # The error must locate the failing section in the file.
+                self.assertIn(f"at file offset {section['sh_offset']}", str(exc))
             else:
                 self.fail('An exception was exected')
 
