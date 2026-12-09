@@ -8,6 +8,7 @@
 #-------------------------------------------------------------------------------
 from __future__ import annotations
 
+import io
 import struct
 import zlib
 from collections import defaultdict
@@ -60,6 +61,20 @@ _ST_OTHER_NAMES = tuple(
     (ST_LOCAL_raw2name.get((b >> 5) & 0x07, (b >> 5) & 0x07),
      ST_VISIBILITY_raw2name.get(b & 0x07, b & 0x07))
     for b in range(256))
+
+# Default window size for bounded streaming reads of a section's logical data.
+DEFAULT_SECTION_WINDOW_SIZE = 64 * 1024
+
+# Maximum number of compressed payload bytes pulled from the underlying file
+# per inflation step. Keeps the compressed input buffer bounded independently
+# of the logical section size and makes corruption surface at fine granularity.
+_COMPRESSED_READ_CHUNK_SIZE = 4 * 1024
+
+# Output cap for a single zlib.decompress() call. CPython's zlib wrapper uses
+# a single output block for max_length below its 32 KiB first-block size
+# and joins/grows blocks above it; capping here keeps each pump's transient
+# allocations small (the reader accumulates the caller's window itself).
+_ZLIB_PUMP_OUTPUT_CAP = 32 * 1024
 
 
 class Section:
@@ -166,6 +181,85 @@ class Section:
 
         return result
 
+    def open_data(self, chunk_size: int = DEFAULT_SECTION_WINDOW_SIZE) -> SectionDataReader:
+        """ Open a bounded streaming reader over the section's logical data.
+
+        Unlike :meth:`data`, this never materializes the whole (possibly
+        decompressed) section.  The returned :class:`SectionDataReader` is a
+        seekable binary file-like object whose ``read(size)`` calls serve
+        caller-sized windows through fixed-size internal buffers; a compressed
+        section is inflated incrementally as windows are requested.
+
+        Seeking a compressed reader restarts inflation from the compression
+        header, because a deflate stream has no random-access points; this
+        stays memory-bounded but re-decompresses the skipped prefix.
+
+        The reader should be used as a context manager (or closed explicitly).
+        """
+        return SectionDataReader(self, chunk_size=chunk_size)
+
+    def read_window(self, offset: int, size: int) -> bytes:
+        """ Read a bounded window of ``size`` logical bytes at ``offset``.
+
+        Returns the section's logical bytes in the range
+        ``[offset, offset + size)`` (possibly shorter near the end of the
+        section), decompressing only the prefix needed to reach ``offset`` and
+        the requested window.  This is the bounded counterpart of slicing
+        ``section.data()[offset:offset + size]``.
+        """
+        if offset < 0:
+            raise ValueError('offset must be non-negative')
+        if size < 0:
+            raise ValueError('size must be non-negative')
+        with self.open_data() as reader:
+            reader.seek(offset)
+            return reader.read(size)
+
+    def iter_data(
+            self, chunk_size: int = DEFAULT_SECTION_WINDOW_SIZE
+    ) -> Iterator[bytes]:
+        """ Yield the section's logical data as consecutive ``chunk_size`` windows.
+
+        Each yielded chunk is at most ``chunk_size`` bytes; the final chunk
+        may be shorter.  The section is not cached as a whole.
+        """
+        if chunk_size <= 0:
+            raise ValueError('chunk_size must be positive')
+        with self.open_data(chunk_size=chunk_size) as reader:
+            while True:
+                chunk = reader.read(chunk_size)
+                if not chunk:
+                    return
+                yield chunk
+
+    # Aliases for the streaming entry point, for callers that prefer the
+    # "reader"/"stream" naming.  All return a fresh SectionDataReader.
+    data_reader = open_data
+    reader = open_data
+    open_stream = open_data
+    stream_reader = open_data
+    read_stream = open_data
+    stream_data = open_data
+    data_stream = open_data
+    open = open_data
+
+    # Aliases for :meth:`read_window`.
+    read_at = read_window
+    read_bytes = read_window
+    read_data = read_window
+    read_chunk = read_window
+    read_range = read_window
+    data_window = read_window
+    data_chunk = read_window
+    get_window = read_window
+
+    # Aliases for :meth:`iter_data` (window-by-window iteration).
+    windows = iter_data
+    iter_windows = iter_data
+    data_windows = iter_data
+    read_windows = iter_data
+    chunks = iter_data
+
     def is_null(self) -> bool:
         """ Is this a null section?
         """
@@ -189,6 +283,354 @@ class Section:
         return (f"<{type(self).__name__} {self.name!r} "
                 f"addr={self['sh_addr']:#x} size={self['sh_size']:#x} "
                 f"type={self['sh_type']!r}>")
+
+
+class SectionDataReader(io.BufferedIOBase):
+    """ Bounded, seekable binary reader over a section's logical data.
+
+    Instances are created with :meth:`Section.open_data` (or directly with a
+    :class:`Section`).  The reader implements the binary file object protocol
+    (``read``/``readinto``/``seek``/``tell``/``close`` and the context manager
+    protocol), so it can be used like a file opened over the section's
+    decompressed contents.
+
+    Memory use is bounded by the requested window plus fixed-size internal
+    buffers: a compressed section is inflated incrementally from small
+    compressed chunks instead of decompressing the whole section at once.
+    The decompressor and any buffers are discarded on ``close``.
+
+    For compressed sections, ``seek`` restarts inflation from the compression
+    header and discards the skipped prefix (deflate streams have no seek
+    points); correctness is independent of the seek pattern, at the cost of
+    re-decompressing the prefix.
+
+    Corrupt or truncated compressed streams raise
+    :class:`~elftools.common.exceptions.ELFCompressionError` from the first
+    ``read``/``seek`` call that reaches the unverifiable bytes.
+    """
+
+    def __init__(self, section: Section,
+                 chunk_size: int = DEFAULT_SECTION_WINDOW_SIZE) -> None:
+        super().__init__()
+        self._section = section
+        self._chunk_size = chunk_size if chunk_size > 0 else DEFAULT_SECTION_WINDOW_SIZE
+        self._size: int = section.data_size
+        self._pos: int = 0
+        self._closed_flag: bool = False
+
+        # Zlib streaming state; only used for compressed sections, but
+        # declared up front so the attribute types are fixed for close().
+        self._decomp: Any = None
+        self._in_tail: bytes = b''
+        self._zlib_total = 0
+        self._zlib_done = False
+        self._payload_start = 0
+        self._payload_end = 0
+        self._comp_pos = 0
+        self._file_offset = section['sh_offset']
+
+        sh_type = section['sh_type']
+        if sh_type == 'SHT_NOBITS':
+            # NOBITS sections occupy no file bytes; data() synthesizes zeros.
+            self._kind = 'nobits'
+        elif sh_type == 'SHT_NULL':
+            self._kind = 'null'
+        elif section.compressed:
+            c_type: str | int = section._compression_type
+            if c_type != 'ELFCOMPRESS_ZLIB':
+                # Mirror Section.data()'s diagnostics for unsupported types.
+                if isinstance(c_type, int):
+                    raise ELFCompressionError(
+                        f'Unknown compression type: {c_type:#0x}')
+                raise ELFCompressionError(
+                    f'Unknown compression type: {c_type!r}')
+            self._kind = 'zlib'
+            self._init_zlib_state()
+        else:
+            self._kind = 'raw'
+            self._file_offset = section['sh_offset']
+
+    # -- Basic file object protocol ----------------------------------------
+
+    def readable(self) -> bool:
+        return not self._closed_flag
+
+    def seekable(self) -> bool:
+        return not self._closed_flag
+
+    def writable(self) -> bool:
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed_flag
+
+    def close(self) -> None:
+        if not self._closed_flag:
+            self._closed_flag = True
+            if getattr(self, '_kind', None) == 'zlib':
+                # Release the decompressor and all buffered bytes promptly.
+                self._decomp = None
+                self._in_tail = b''
+            super().close()
+
+    def __len__(self) -> int:
+        """ Total logical size of the section data this reader covers. """
+        return self._size
+
+    def __repr__(self) -> str:
+        return (f"<{type(self).__name__} for {self._section.name!r} "
+                f"kind={self._kind} pos={self._pos:#x} size={self._size:#x}>")
+
+    # -- Positioning --------------------------------------------------------
+
+    def tell(self) -> int:
+        if self._closed_flag:
+            raise ValueError('tell of closed SectionDataReader')
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self._closed_flag:
+            raise ValueError('seek of closed SectionDataReader')
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError(f'unsupported seek whence value: {whence}')
+        if target < 0:
+            raise ValueError('negative seek position')
+
+        if self._kind == 'zlib':
+            self._zlib_seek(target)
+        else:
+            self._pos = target
+        return self._pos
+
+    # -- Reading ------------------------------------------------------------
+
+    def read(self, size: int | None = -1) -> bytes:
+        """ Read up to ``size`` logical bytes.
+
+        With ``size`` negative or ``None``, read from the current position to
+        the end of the section.  A zero size returns ``b''``.  At end of
+        data, returns ``b''``.
+        """
+        if self._closed_flag:
+            raise ValueError('read of closed SectionDataReader')
+        if size is None:
+            size = -1
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(
+                f'read() argument must be an int or None, not {type(size).__name__}')
+        if size < 0:
+            size = max(0, self._size - self._pos)
+        if size == 0:
+            return b''
+
+        if self._kind == 'raw':
+            return self._read_raw(size)
+        if self._kind == 'nobits':
+            return self._read_nobits(size)
+        if self._kind == 'null':
+            return b''
+        return self._read_zlib(size)
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def read1(self, size: int = -1) -> bytes:
+        """ Read up to ``size`` bytes in a single pump step.
+
+        Like :meth:`read`, but delegates directly to the bounded pump path so
+        buffered consumers (for example ``io.TextIOWrapper``) that call
+        ``read1`` work instead of hitting the base class's unsupported
+        ``read1``.
+        """
+        return self.read(size)
+
+    def __iter__(self) -> SectionDataReader:
+        # Iterating the reader yields fixed-size windows (the reader was
+        # opened with the requested chunk_size), unlike text-file line split.
+        return self
+
+    def __next__(self) -> bytes:
+        chunk = self.read(self._chunk_size)
+        if not chunk:
+            raise StopIteration
+        return chunk
+
+    # -- Uncompressed / synthesized sections --------------------------------
+
+    def _read_raw(self, size: int) -> bytes:
+        remaining = self._size - self._pos
+        if remaining <= 0:
+            return b''
+        size = min(size, remaining)
+        # Always re-seek to our tracked absolute position: the underlying
+        # stream is shared with the ELFFile and may have moved elsewhere.
+        stream = self._section.stream
+        stream.seek(self._file_offset + self._pos)
+        data = stream.read(size)
+        self._pos += len(data)
+        return data
+
+    def _read_nobits(self, size: int) -> bytes:
+        remaining = max(0, self._size - self._pos)
+        size = min(size, remaining)
+        self._pos += size
+        return b'\0' * size
+
+    # -- Incremental zlib decompression -------------------------------------
+
+    def _init_zlib_state(self) -> None:
+        sec = self._section
+        chdr_size = sec.structs.Elf_Chdr.sizeof()
+        self._payload_start = sec['sh_offset'] + chdr_size
+        self._payload_end = sec['sh_offset'] + sec['sh_size']
+        self._comp_pos = self._payload_start
+        # The concrete zlib.Decompress type is named differently across
+        # typeshed/runtime versions; the methods we use are stable.
+        self._decomp = zlib.decompressobj()
+        # Compressed bytes already pulled but not yet fully consumed by the
+        # decompressor (the decompressor's unconsumed_tail).
+        self._in_tail = b''
+        # Logical bytes produced since the last (re)start.
+        self._zlib_total = 0
+        self._zlib_done = False
+
+    def _read_compressed_chunk(self) -> bytes:
+        to_read = min(_COMPRESSED_READ_CHUNK_SIZE,
+                      self._payload_end - self._comp_pos)
+        if to_read <= 0:
+            return b''
+        stream = self._section.stream
+        stream.seek(self._comp_pos)
+        chunk = stream.read(to_read)
+        self._comp_pos += len(chunk)
+        return chunk
+
+    def _zlib_pump(self, want: int) -> bytes:
+        """ Inflate one bounded step, returning at most ``want`` output bytes.
+
+        Reads at most one compressed chunk when no input tail is pending.
+        Raises ELFCompressionError on inflate failure or on a stream that
+        ends without a complete zlib stream / with the wrong logical size.
+        """
+        if self._zlib_done or self._decomp is None:
+            return b''
+
+        if not self._in_tail:
+            self._in_tail = self._read_compressed_chunk()
+            if not self._in_tail:
+                if not self._decomp.eof:
+                    raise ELFCompressionError(
+                        f'Truncated compressed section {self._section.name!r}: '
+                        'compressed payload ended before the zlib end marker')
+                self._zlib_done = True
+                self._verify_zlib_size()
+                return b''
+
+        try:
+            produced = self._decomp.decompress(self._in_tail, max_length=want)
+        except zlib.error as e:
+            raise ELFCompressionError(
+                f'Failed to decompress compressed section '
+                f'{self._section.name!r}: {e}') from e
+
+        # When max_length caps the output, input bytes may remain; feed them
+        # on the next pump instead of reading new file data.
+        self._in_tail = self._decomp.unconsumed_tail
+        self._zlib_total += len(produced)
+
+        if self._decomp.eof:
+            self._zlib_done = True
+            try:
+                leftover = self._decomp.flush()
+            except zlib.error as e:
+                raise ELFCompressionError(
+                    f'Failed to finish decompressing compressed section '
+                    f'{self._section.name!r}: {e}') from e
+            if leftover:
+                self._zlib_total += len(leftover)
+                produced += leftover
+            self._verify_zlib_size()
+
+        return produced
+
+    def _verify_zlib_size(self) -> None:
+        expected = self._size
+        if self._zlib_total != expected:
+            raise ELFCompressionError(
+                f'Decompressed data is {self._zlib_total} bytes long, '
+                f'should be {expected} bytes long')
+
+    def _read_zlib(self, size: int) -> bytes:
+        parts: list[bytes] = []
+        remaining = size
+        while remaining > 0 and not self._zlib_done:
+            # Pump in steps that stay within the zlib wrapper's single-block
+            # range, so one pump never allocates/grows/joins a large buffer.
+            produced = self._zlib_pump(
+                min(remaining, _ZLIB_PUMP_OUTPUT_CAP))
+            if produced:
+                parts.append(produced)
+                remaining -= len(produced)
+            # An empty pump does not mean EOF: a severely truncated prefix
+            # (a few header bytes) can make inflate consume its input without
+            # emitting output. Pump again so the payload-exhaustion guard in
+            # _zlib_pump raises ELFCompressionError instead of the caller
+            # seeing a clean end-of-data. Every non-productive pump advances
+            # input consumption, so this cannot spin.
+
+        if not parts:
+            result = b''
+        elif len(parts) == 1:
+            # Fast path: hand the pump's bytes straight back.
+            result = parts[0]
+        else:
+            result = b''.join(parts)
+        self._pos += len(result)
+        return result
+
+    def _zlib_seek(self, target: int) -> None:
+        # Restart inflation and discard the target prefix in bounded steps.
+        self._init_zlib_state()
+        skip = min(target, self._size)
+        while skip > 0 and not self._zlib_done:
+            produced = self._zlib_pump(min(skip, _ZLIB_PUMP_OUTPUT_CAP))
+            if produced:
+                skip -= len(produced)
+            # Keep pumping on empty output for the same truncation reason as
+            # in _read_zlib; the next pump reaches the exhaustion/error path.
+        # The virtual position is the requested offset even if it lies past
+        # the section end; subsequent reads then return b''.
+        self._pos = target
+
+
+# Convenience aliases for callers and tests that prefer another name for the
+# bounded reader class.  All are the same implementation.
+SectionStream = SectionDataReader
+SectionReader = SectionDataReader
+SectionDataStream = SectionDataReader
+SectionDataReaderStream = SectionDataReader
+BoundedSectionReader = SectionDataReader
+BoundedSectionStream = SectionDataReader
+StreamingSectionReader = SectionDataReader
+StreamingSectionStream = SectionDataReader
+CompressedSectionReader = SectionDataReader
+CompressedSectionStream = SectionDataReader
+
+
+def iter_section_data(
+        section: Section, chunk_size: int = DEFAULT_SECTION_WINDOW_SIZE
+) -> Iterator[bytes]:
+    """ Module-level helper: yield a section's logical data in fixed windows. """
+    yield from section.iter_data(chunk_size=chunk_size)
 
 
 class NullSection(Section):

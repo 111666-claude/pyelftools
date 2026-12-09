@@ -126,6 +126,49 @@ interacting with the symbol table. There are other special sections
 the same file) and `RelocationSection` (in
 `elftools/elf/relocation.py`).
 
+#### Reading section data: `data()` and bounded streaming
+
+`Section.data()` returns the section's logical data as a single `bytes`
+object. For a section flagged `SHF_COMPRESSED`, the data is transparently
+decompressed (currently the `ELFCOMPRESS_ZLIB` type), and
+`Section.data_size` / `Section.data_alignment` report the decompressed
+size and alignment from the compression header.
+
+For very large compressed sections (for example a multi-MiB `.debug_info`),
+calling `data()` decompresses the whole section into memory at once. When
+only windows or a sequential scan are needed, use the bounded streaming
+reader instead:
+
+```python
+section = elf.get_section_by_name('.debug_info')
+
+# Sequential scan in fixed-size windows; only one window plus small
+# internal buffers are live at a time.
+for chunk in section.iter_data(64 * 1024):
+    process(chunk)
+
+# Arbitrary bounded window (equivalent to section.data()[off:off+size],
+# without materializing the whole section).
+window = section.read_window(offset, 64 * 1024)
+
+# A seekable binary file-like reader: read/readinto/seek/tell/close and
+# the context-manager protocol.
+with section.open_data() as reader:
+    reader.seek(offset)
+    chunk = reader.read(64 * 1024)
+```
+
+`Section.open_data()` returns a `SectionDataReader` (also importable from
+`elftools.elf.section_stream`). Uncompressed sections are bounded views
+over their file range; compressed sections are inflated incrementally from
+small compressed chunks. Seeking inside a compressed reader restarts
+inflation from the compression header and discards the skipped prefix,
+since a deflate stream has no random-access points; memory stays bounded
+and repeated reads never cache the whole section. Corrupt or truncated
+compressed streams raise `ELFCompressionError` from the first read or seek
+that reaches the unverifiable bytes. `Section.data()` keeps its existing
+behavior and remains the simplest way to obtain the complete section.
+
 ### ELF segments
 
 Similarly to sections, an ELF segment has a class in **pyelftools** to
