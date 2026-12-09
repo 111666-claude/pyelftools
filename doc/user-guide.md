@@ -126,6 +126,33 @@ interacting with the symbol table. There are other special sections
 the same file) and `RelocationSection` (in
 `elftools/elf/relocation.py`).
 
+#### Symbol lookup by name and replacing the data source
+
+`SymbolTableSection.get_symbol_by_name(name)` returns a list of all
+`Symbol` objects with that name (in symbol-index order), or `None` when
+no such symbol exists. Duplicate names therefore return every matching
+symbol at its real index. The first name lookup builds a compact
+name-to-index cache (arrays plus an open-addressed hash table, not a
+dictionary of decoded strings), so an 80k-symbol table keeps only a few
+MiB of cached index memory and repeated queries are fast. The symbol and
+string table raw bytes are also cached for fast `get_symbol` /
+`iter_symbols` access; compressed string tables are decompressed on
+first use and their names resolve correctly.
+
+An `ELFFile` is bound to one binary stream, but the same object (and
+section objects obtained from it, such as a long-lived `.symtab`) can be
+reused for several memory images. Call `ELFFile.replace_stream(stream)`
+to point it at a new stream: the ELF metadata and every live section
+header are refreshed and all cached symbol/string data and name indexes
+are invalidated, so subsequent lookups immediately reflect the new
+image (names absent from the new image no longer match). Assigning
+`elf.stream = stream` does the same. If the bytes behind the *same*
+stream object are overwritten in place, call
+`ELFFile.invalidate_caches()`; a single symbol table can also be reset
+with `SymbolTableSection.invalidate_cache()` (alias
+`clear_cache()`). Name lookups are safe for concurrent read-only use
+against a stable image.
+
 ### ELF segments
 
 Similarly to sections, an ELF segment has a class in **pyelftools** to

@@ -11,6 +11,8 @@ from __future__ import annotations
 import io
 import os
 import struct
+import threading
+import weakref
 import zlib
 from functools import cached_property
 from io import BytesIO
@@ -82,13 +84,27 @@ class ELFFile:
 
             e_ident_raw:
                 the raw e_ident field of the header
+
+        The same ELFFile may be pointed at a different binary image after
+        construction via :meth:`replace_stream` (or by assigning ``stream``);
+        all cached section/symbol data is invalidated and live section
+        objects keep working against the new source. :meth:`invalidate_caches`
+        drops caches without changing the stream, e.g. after the backing
+        stream's contents were mutated in place.
     """
     def __init__(
         self,
         stream: IO[bytes],
         stream_loader: Callable[[str], IO[bytes]] | None = None,
     ) -> None:
-        self.stream = stream
+        # Weak references to section objects created through this ELFFile, so
+        # a data-source replacement can refresh/invalidate the ones the caller
+        # still holds (e.g. a long-lived SymbolTableSection). Weak refs keep
+        # per-call section objects from being retained here.
+        self._section_refs: list[weakref.ref[Section]] = []
+        self._sections_lock = threading.Lock()
+
+        self._stream = stream
         self.stream.seek(0, io.SEEK_END)
         self.stream_len = self.stream.tell()
 
@@ -107,6 +123,137 @@ class ELFFile:
         self.e_ident_raw = self.stream.read(16)
 
         self.stream_loader = stream_loader
+
+    @property
+    def stream(self) -> IO[bytes]:
+        """ The binary stream holding the ELF data.
+
+            Assigning a new stream after construction replaces the data source
+            and performs the same full refresh as :meth:`replace_stream`: the
+            ELF metadata is re-parsed and all live section objects (including
+            a held ``.symtab``) have their headers and caches refreshed.
+        """
+        return self._stream
+
+    @stream.setter
+    def stream(self, value: IO[bytes]) -> None:
+        self.replace_stream(value)
+
+    def replace_stream(self, stream: IO[bytes]) -> None:
+        """ Replace the underlying data source with |stream|.
+
+            This is the explicit way to reuse one ELFFile (and section
+            objects previously obtained from it, such as a held
+            ``.symtab``) across multiple memory images. The new stream must
+            contain a valid ELF object in the same binary-stream contract as
+            the constructor.
+
+            The ELF identification, header and struct layout are rebuilt from
+            the new image; ELF-level caches (section name map, section-header
+            string table) are dropped; and every live section created by this
+            ELFFile has its header refreshed at its section index, its stream
+            and structs rebound, and its lazily cached data invalidated.
+            Immediately after this call, name lookups reflect the new symbol
+            table: names that existed only in the old image no longer match,
+            duplicate names return their real indices, and new names resolve.
+
+            The caller retains ownership of both streams (this method does not
+            close the previous one).
+        """
+        # Assign the backing field directly so the property setter does not
+        # recurse into this method.
+        self._stream = stream
+        self._reload_metadata_and_caches()
+
+    # Alias matching the "replace the data source" wording.
+    replace_data_source = replace_stream
+
+    def invalidate_caches(self) -> None:
+        """ Refresh metadata and drop all cached ELF/section/symbol results.
+
+            Use this after the bytes behind the current stream were mutated
+            in place (the same stream object now holds a different image), or
+            whenever cached lookups must be forced to re-read the source. The
+            ELF header/identification and every live section header are
+            re-read from the current stream, the section name map and
+            section-header string table are dropped, and each live section
+            clears its lazily cached buffers and indexes (including
+            symbol-table name indexes).
+        """
+        self._reload_metadata_and_caches()
+
+    # Compatibility alias for the common "clear caches" naming.
+    clear_caches = invalidate_caches
+
+    # Alias used by callers that think of this as reloading the current
+    # (possibly mutated) stream.
+    reload = invalidate_caches
+
+    def _reload_metadata_and_caches(self) -> None:
+        """ Re-parse ELF/section metadata from the current stream and
+            invalidate every derived cache on live sections.
+        """
+        self.stream.seek(0, io.SEEK_END)
+        self.stream_len = self.stream.tell()
+
+        # Re-run the format-dependent setup from the current image.
+        self._identify_file()
+        self.structs = ELFStructs(
+            little_endian=self.little_endian,
+            elfclass=self.elfclass)
+        self.structs.create_basic_structs()
+        self.header = self._parse_elf_header()
+        self.structs.create_advanced_structs(
+                self['e_type'],
+                self['e_machine'],
+                self['e_ident']['EI_OSABI'])
+        self.stream.seek(0)
+        self.e_ident_raw = self.stream.read(16)
+
+        self._drop_elf_level_caches()
+        for section in self._live_sections():
+            section.stream = self.stream
+            section.structs = self.structs
+            section_index = getattr(section, '_elf_section_index', None)
+            if section_index is not None:
+                # Refresh the header in place so offsets/sizes from the new
+                # image are used even when the section layout shifted.
+                new_header = self._get_section_header(section_index)
+                new_name = self._get_section_name(new_header)
+                section.refresh_header(new_header, new_name)
+            section.invalidate_cache()
+
+    def _drop_elf_level_caches(self) -> None:
+        self.__dict__.pop('_section_name_map', None)
+        self.__dict__.pop('_section_header_stringtable', None)
+
+    def _register_section(self, section: Section) -> None:
+        """ Track a section weakly for later cache invalidation."""
+        with self._sections_lock:
+            self._section_refs.append(weakref.ref(section))
+            # Bound the registry for long-lived sessions that create many
+            # short-lived sections; drop refs whose objects are gone.
+            if len(self._section_refs) > 256:
+                self._section_refs = [
+                    ref for ref in self._section_refs if ref() is not None]
+
+    def _live_sections(self) -> list[Section]:
+        """ Return currently alive tracked sections, pruning dead refs."""
+        with self._sections_lock:
+            refs = list(self._section_refs)
+        live: list[Section] = []
+        dead: list[weakref.ref[Section]] = []
+        for ref in refs:
+            section = ref()
+            if section is None:
+                dead.append(ref)
+            else:
+                live.append(section)
+        if dead:
+            with self._sections_lock:
+                self._section_refs = [
+                    ref for ref in self._section_refs if ref() is not None]
+        return live
 
     @classmethod
     def load_from_path(cls, path: str | bytes) -> ELFFile:
@@ -172,7 +319,7 @@ class ELFFile:
         section_header = self._get_section_header(n)
         if type and section_header.sh_type not in type:
             raise ELFError("Unexpected section type {}, expected {}".format(section_header['sh_type'], type))
-        return self._make_section(section_header)
+        return self._make_section(section_header, n)
 
     def _get_linked_symtab_section(self, n: int) -> SymbolTableSection:
         """ Get the section at index #n from the file, throws
@@ -182,7 +329,7 @@ class ELFFile:
         section_header = self._get_section_header(n)
         if section_header['sh_type'] not in ('SHT_SYMTAB', 'SHT_DYNSYM'):
             raise ELFError(f"Section points at section {int(n)} of type {section_header['sh_type']}, expected SHT_SYMTAB/SHT_DYNSYM")
-        section = self._make_section(section_header)
+        section = self._make_section(section_header, n)
         assert isinstance(section, SymbolTableSection)
         return section
 
@@ -194,7 +341,7 @@ class ELFFile:
         section_header = self._get_section_header(n)
         if section_header['sh_type'] != 'SHT_STRTAB':
             raise ELFError(f"SHT_SYMTAB section points at section {int(n)} of type {section_header['sh_type']}, expected SHT_STRTAB")
-        section = self._make_section(section_header)
+        section = self._make_section(section_header, n)
         assert isinstance(section, StringTableSection)
         return section
 
@@ -742,7 +889,21 @@ class ELFFile:
         name_offset = section_header['sh_name']
         return self._section_header_stringtable.get_string(name_offset)
 
-    def _make_section(self, section_header: Container) -> Section:
+    def _make_section(
+        self,
+        section_header: Container,
+        section_index: int | None = None,
+    ) -> Section:
+        """ Create a section object of the appropriate type, tag it with its
+            section-table index and register it for cache invalidation.
+        """
+        section = self._build_section(section_header)
+        if section_index is not None:
+            section._elf_section_index = section_index
+        self._register_section(section)
+        return section
+
+    def _build_section(self, section_header: Container) -> Section:
         """ Create a section object of the appropriate type
         """
         name = self._get_section_name(section_header)
